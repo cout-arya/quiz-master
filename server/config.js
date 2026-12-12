@@ -11,11 +11,15 @@ const weakSecrets = new Set([
     'changeme'
 ]);
 const JWT_SECRET = isProd
-    ? (configuredSecret && !weakSecrets.has(configuredSecret) ? configuredSecret : null)
+    ? (configuredSecret
+        && configuredSecret.length >= 32
+        && !weakSecrets.has(configuredSecret)
+        ? configuredSecret
+        : null)
     : (configuredSecret || 'dev-only-insecure-secret');
 
 if (!JWT_SECRET) {
-    throw new Error('JWT_SECRET must be set to a strong value when NODE_ENV=production');
+    throw new Error('JWT_SECRET must be set to a random value of at least 32 characters when NODE_ENV=production');
 }
 
 module.exports = {

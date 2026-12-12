@@ -14,6 +14,14 @@ function handleValidationErrors(req, res) {
     return null;
 }
 
+// Distinguish "database is unreachable" (an outage, retry later) from a bad
+// request. Returning 500 "Registration failed" hides the real cause.
+function isDatabaseUnavailable(err) {
+    return err?.name === 'MongooseServerSelectionError'
+        || err?.name === 'MongoNetworkError'
+        || /buffering timed out|server selection timed out/i.test(err?.message || '');
+}
+
 // Register
 router.post('/register',
     body('username').trim().isLength({ min: 3, max: 30 }).withMessage('Username must be 3–30 characters'),
@@ -34,6 +42,10 @@ router.post('/register',
             if (err.name === 'ValidationError') {
                 const first = Object.values(err.errors || {})[0];
                 return res.status(400).json({ message: first?.message || 'Invalid registration data' });
+            }
+            if (isDatabaseUnavailable(err)) {
+                console.error('Register error (database unavailable):', err.message);
+                return res.status(503).json({ message: 'Database unavailable — please try again shortly' });
             }
             console.error('Register error:', err);
             res.status(500).json({ message: 'Registration failed' });
@@ -58,6 +70,10 @@ router.post('/login',
             const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '7d' });
             res.json({ token, username: user.username });
         } catch (err) {
+            if (isDatabaseUnavailable(err)) {
+                console.error('Login error (database unavailable):', err.message);
+                return res.status(503).json({ message: 'Database unavailable — please try again shortly' });
+            }
             console.error('Login error:', err);
             res.status(500).json({ message: 'Login failed' });
         }

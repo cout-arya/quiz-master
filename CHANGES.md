@@ -329,6 +329,26 @@ These are the "death by a thousand cuts" bugs: duplicate lobby entries, off-by-t
 
 ---
 
+### 4.15 Startup & Database Failures
+
+**Problem**
+- `mongoose.connect()` was fire-and-forget: the server started listening even when the database was unreachable.
+- With a dead `MONGODB_URI`, the first registration sat for ~10 seconds while Mongoose buffered the write, then returned a generic `500 Registration failed` with no hint about the cause.
+- The production JWT check accepted any non-placeholder string, no matter how short.
+
+**Fix**
+- `server/index.js` now connects **before** listening, uses a 10 s `serverSelectionTimeoutMS`, and exits with an explicit message if the connection fails.
+- `POST /api/auth/register` and `/login` return `503 Database unavailable — please try again shortly` for selection/network errors, so an outage is not reported as an application bug.
+- Production `JWT_SECRET` must now be at least 32 characters, not just non-placeholder.
+
+**Why it matters**
+The most common local setup failure is a wrong or expired database URI. Failing loudly at boot and distinguishing `503` (dependency down) from `500` (bug) saves hours of debugging and is the correct HTTP contract for a transient dependency outage.
+
+**Verified by**
+A real registration against local MongoDB returned `201`, and the test user was removed afterwards.
+
+---
+
 ## 5. Verification
 
 ```bash
