@@ -10,16 +10,36 @@ const weakSecrets = new Set([
     'secret',
     'changeme'
 ]);
-const JWT_SECRET = isProd
-    ? (configuredSecret
-        && configuredSecret.length >= 32
-        && !weakSecrets.has(configuredSecret)
-        ? configuredSecret
-        : null)
-    : (configuredSecret || 'dev-only-insecure-secret');
 
-if (!JWT_SECRET) {
-    throw new Error('JWT_SECRET must be set to a random value of at least 32 characters when NODE_ENV=production');
+let JWT_SECRET;
+
+if (isProd) {
+    const missing = [];
+
+    if (!configuredSecret || configuredSecret.length < 32 || weakSecrets.has(configuredSecret)) {
+        missing.push('JWT_SECRET (at least 32 random characters)');
+    }
+    if (!process.env.MONGODB_URI) {
+        missing.push('MONGODB_URI');
+    }
+    if (!process.env.OPENAI_API_KEY) {
+        missing.push('OPENAI_API_KEY');
+    }
+    if (!process.env.CLIENT_URL) {
+        missing.push('CLIENT_URL (public URL of this app, e.g. https://your-app.onrender.com)');
+    }
+
+    if (missing.length > 0) {
+        throw new Error(
+            'Missing or invalid production environment variables:\n  - '
+            + missing.join('\n  - ')
+            + '\nSet these in your hosting provider\'s dashboard (Render, Railway, Heroku, etc.).'
+        );
+    }
+
+    JWT_SECRET = configuredSecret;
+} else {
+    JWT_SECRET = configuredSecret || 'dev-only-insecure-secret';
 }
 
 module.exports = {
