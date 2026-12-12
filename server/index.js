@@ -25,7 +25,7 @@ const MONGO_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/ai-quiz-
 // so it is better to stop with a clear reason than to serve 500s.
 mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 10000 })
     .then(() => {
-        console.log('MongoDB Connected');
+        console.log(`MongoDB Connected: ${mongoose.connection.host}/${mongoose.connection.name}`);
         server.listen(PORT, () => {
             console.log(`Server running on port ${PORT}`);
         });
