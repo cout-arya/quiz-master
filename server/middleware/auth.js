@@ -1,10 +1,9 @@
 const jwt = require('jsonwebtoken');
-
-const JWT_SECRET = process.env.JWT_SECRET || 'secret_key_change_me';
+const { JWT_SECRET } = require('../config');
 
 module.exports = (req, res, next) => {
     const authHeader = req.headers.authorization;
-    const token = authHeader?.split(' ')[1];
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
 
     if (!token) {
         return res.status(401).json({ error: 'Unauthorized — no token provided' });
@@ -12,7 +11,7 @@ module.exports = (req, res, next) => {
 
     try {
         req.user = jwt.verify(token, JWT_SECRET);
-        next();
+        return next();
     } catch (err) {
         return res.status(401).json({ error: 'Invalid or expired token' });
     }

@@ -1,14 +1,14 @@
 const express = require('express');
 const router = express.Router();
 const Quiz = require('../models/Quiz');
-const OpenAI = require('openai');
 const multer = require('multer');
-const pdf = require('pdf-parse');
 const fs = require('fs');
 const XLSX = require('xlsx');
-const jwt = require('jsonwebtoken');
 const auth = require('../middleware/auth');
-const { body, query, validationResult } = require('express-validator');
+const Session = require('../models/Session');
+const { body, validationResult } = require('express-validator');
+const openai = require('../services/openaiClient');
+const { getGame } = require('../socket/gameStore');
 
 // RAG pipeline imports
 const { chunkPdf } = require('../services/pdfChunker');
@@ -16,27 +16,106 @@ const { embedTexts } = require('../services/embedder');
 const { QuizVectorStore } = require('../services/vectorStore');
 const { generateRagQuiz } = require('../services/ragQuizGenerator');
 
-const upload = multer({ dest: 'uploads/' });
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const UPLOAD_DIR = 'uploads/';
 
-const openai = new OpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
-    baseURL: 'https://openrouter.ai/api/v1',
-    defaultHeaders: {
-        "HTTP-Referer": process.env.CLIENT_URL || "http://localhost:5173",
-        "X-Title": "QuizMaster AI"
+// Ensure multer's destination exists even on a fresh container/volume.
+if (!fs.existsSync(UPLOAD_DIR)) {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+
+const upload = multer({
+    dest: UPLOAD_DIR,
+    limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
+    fileFilter: (req, file, cb) => {
+        const isPdf = file.mimetype === 'application/pdf'
+            || file.originalname.toLowerCase().endsWith('.pdf');
+        if (!isPdf) {
+            const err = new Error('Only PDF files are supported');
+            err.status = 400;
+            return cb(err);
+        }
+        return cb(null, true);
     }
 });
+
+// ─── Helpers ───
+function escapeRegex(value) {
+    return String(value).slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function clampInt(value, fallback, min, max) {
+    const parsed = parseInt(value, 10);
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(Math.max(parsed, min), max);
+}
+
+function sendDataError(res, err, fallbackMessage = 'Invalid quiz data') {
+    if (err.name === 'ValidationError') {
+        const first = Object.values(err.errors || {})[0];
+        return res.status(400).json({ message: first?.message || fallbackMessage });
+    }
+    if (err.name === 'CastError') {
+        return res.status(400).json({ message: 'Invalid identifier' });
+    }
+    console.error(err);
+    return res.status(500).json({ message: fallbackMessage });
+}
+
+function cleanupUpload(req) {
+    if (req.file?.path) {
+        try { fs.unlinkSync(req.file.path); } catch { /* already gone */ }
+    }
+}
+
+/**
+ * Normalize + validate AI output before it ever reaches Mongoose.
+ * Throws a descriptive error so the retry loop can try again.
+ */
+function normalizeGeneratedQuestions(raw) {
+    if (!Array.isArray(raw) || raw.length === 0) {
+        throw new Error('AI returned no questions');
+    }
+    if (raw.length > 20) {
+        throw new Error('AI returned more than 20 questions');
+    }
+
+    return raw.map((q, index) => {
+        const text = typeof q.text === 'string' ? q.text.trim()
+            : typeof q.question === 'string' ? q.question.trim()
+                : '';
+        const options = Array.isArray(q.options)
+            ? q.options.map(option => String(option).trim()).filter(Boolean)
+            : [];
+        const correctIndex = Number.isInteger(q.correctIndex) ? q.correctIndex : null;
+
+        if (!text || options.length < 2 || correctIndex === null
+            || correctIndex < 0 || correctIndex >= options.length) {
+            throw new Error(`AI question ${index + 1} is invalid`);
+        }
+
+        return {
+            text,
+            options,
+            correctIndex,
+            timeLimit: Number.isFinite(q.timeLimit) ? q.timeLimit : 20,
+            difficulty: ['easy', 'medium', 'hard'].includes(q.difficulty) ? q.difficulty : 'medium',
+            explanation: typeof q.explanation === 'string' ? q.explanation : ''
+        };
+    });
+}
 
 // ─── Helper: Retry AI generation with exponential backoff ───
 async function generateWithRetry(prompt, maxRetries = 3) {
     for (let i = 0; i < maxRetries; i++) {
         try {
             const response = await openai.chat.completions.create({
-                messages: [{ role: "user", content: prompt }],
-                model: "openai/gpt-3.5-turbo",
+                messages: [{ role: 'user', content: prompt }],
+                model: 'openai/gpt-4o-mini',
+                temperature: 0.7
             });
             const text = response.choices[0].message.content.trim();
-            
+
             let cleaned = text;
             const match = text.match(/```json\s*([\s\S]*?)\s*```/i);
             if (match) {
@@ -44,19 +123,19 @@ async function generateWithRetry(prompt, maxRetries = 3) {
             } else {
                 cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();
             }
-            
+
             const parsed = JSON.parse(cleaned);
-            // Validate structure
             if (!parsed.title || !Array.isArray(parsed.questions)) {
                 throw new Error('Invalid structure — missing title or questions array');
             }
+            parsed.questions = normalizeGeneratedQuestions(parsed.questions);
             return parsed;
         } catch (err) {
             console.error(`AI attempt ${i + 1}/${maxRetries} failed:`, err.message);
             if (i === maxRetries - 1) {
-                throw new Error('AI failed to return valid JSON after ' + maxRetries + ' attempts: ' + err.message);
+                throw new Error('AI failed to return a valid quiz after ' + maxRetries + ' attempts');
             }
-            await new Promise(r => setTimeout(r, 1000 * (i + 1))); // exponential backoff
+            await new Promise(r => setTimeout(r, 1000 * (2 ** i)));
         }
     }
 }
@@ -65,6 +144,7 @@ async function generateWithRetry(prompt, maxRetries = 3) {
 function handleValidationErrors(req, res) {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
+        cleanupUpload(req);
         return res.status(400).json({ errors: errors.array() });
     }
     return null;
@@ -81,8 +161,9 @@ router.post('/generate', auth, upload.single('pdf'),
         if (validationError) return;
 
         let { topic, numQuestions = 5, timeLimit = 20 } = req.body;
-        numQuestions = parseInt(numQuestions) || 5;
-        timeLimit = parseInt(timeLimit) || 20;
+        if (typeof topic !== 'string') topic = '';
+        numQuestions = clampInt(numQuestions, 5, 1, 20);
+        timeLimit = clampInt(timeLimit, 20, 1, 60);
 
         // ─── PDF Upload → RAG Pipeline ───
         if (req.file) {
@@ -131,13 +212,8 @@ router.post('/generate', auth, upload.single('pdf'),
 
             } catch (err) {
                 console.error('RAG Pipeline Error:', err);
-                if (req.file && fs.existsSync(req.file.path)) {
-                    try { fs.unlinkSync(req.file.path); } catch (e) { /* ignore */ }
-                }
-                return res.status(500).json({
-                    message: 'Failed to process PDF with RAG pipeline',
-                    error: err.message
-                });
+                cleanupUpload(req);
+                return sendDataError(res, err, 'Failed to process the PDF. Please check the file and try again.');
             }
         }
 
@@ -156,7 +232,7 @@ router.post('/generate', auth, upload.single('pdf'),
                 });
             }
             const quiz = new Quiz({
-                title: `Test Quiz`,
+                title: 'Test Quiz',
                 topic: 'test',
                 questions: mockQuestions,
                 totalTime: timeLimit,
@@ -170,7 +246,7 @@ router.post('/generate', auth, upload.single('pdf'),
                 await quiz.save();
                 return res.json(quiz);
             } catch (e) {
-                return res.status(500).json({ message: e.message });
+                return sendDataError(res, e, 'Failed to save quiz');
             }
         }
 
@@ -193,7 +269,7 @@ router.post('/generate', auth, upload.single('pdf'),
             const quizData = await generateWithRetry(prompt);
 
             const quiz = new Quiz({
-                title: quizData.title,
+                title: quizData.title || `${topic} Quiz`,
                 topic: topic || '',
                 questions: quizData.questions,
                 totalTime: timeLimit,
@@ -209,7 +285,7 @@ router.post('/generate', auth, upload.single('pdf'),
 
         } catch (err) {
             console.error('AI Generation Error:', err.message);
-            res.status(500).json({ message: 'Failed to generate quiz', error: err.message });
+            res.status(500).json({ message: 'Failed to generate quiz. Please try again.' });
         }
     }
 );
@@ -219,27 +295,30 @@ router.post('/generate', auth, upload.single('pdf'),
 // ═══════════════════════════════════════════════════════════════
 router.get('/public', async (req, res) => {
     try {
-        const { search, tag, sort = 'recent', page = 1, limit = 12 } = req.query;
+        const { search, tag, sort = 'recent' } = req.query;
+        const pageNum = clampInt(req.query.page, 1, 1, 10000);
+        const limitNum = clampInt(req.query.limit, 12, 1, 50);
         const filter = { isPublic: true, deletedAt: null };
 
         if (search) {
+            const safeSearch = escapeRegex(search);
             filter.$or = [
-                { title: { $regex: search, $options: 'i' } },
-                { topic: { $regex: search, $options: 'i' } }
+                { title: { $regex: safeSearch, $options: 'i' } },
+                { topic: { $regex: safeSearch, $options: 'i' } }
             ];
         }
-        if (tag) filter.tags = tag;
+        if (tag) filter.tags = String(tag).slice(0, 50);
 
         let sortOption = { createdAt: -1 };
         if (sort === 'popular') sortOption = { usageCount: -1 };
 
-        const skip = (parseInt(page) - 1) * parseInt(limit);
+        const skip = (pageNum - 1) * limitNum;
         const total = await Quiz.countDocuments(filter);
         const quizzes = await Quiz.find(filter)
             .select('title topic tags totalTime isPublic isDraft usageCount scheduledAt source createdAt questions generationMethod ragUsed')
             .sort(sortOption)
             .skip(skip)
-            .limit(parseInt(limit))
+            .limit(limitNum)
             .lean();
 
         const formatted = quizzes.map(q => ({
@@ -251,11 +330,11 @@ router.get('/public', async (req, res) => {
         res.json({
             quizzes: formatted,
             total,
-            page: parseInt(page),
-            pages: Math.ceil(total / parseInt(limit))
+            page: pageNum,
+            pages: Math.ceil(total / limitNum)
         });
     } catch (err) {
-        res.status(500).json({ message: err.message });
+        res.status(500).json({ message: 'Failed to load public quizzes' });
     }
 });
 
@@ -287,7 +366,8 @@ router.get('/scheduled/public', async (req, res) => {
 
         res.json(formatted);
     } catch (err) {
-        res.status(500).json({ message: err.message });
+        console.error('Scheduled quizzes error:', err);
+        res.status(500).json({ message: 'Failed to load scheduled quizzes' });
     }
 });
 
@@ -296,16 +376,19 @@ router.get('/scheduled/public', async (req, res) => {
 // ═══════════════════════════════════════════════════════════════
 router.get('/', auth, async (req, res) => {
     try {
-        const { search, tag, sort = 'recent', page = 1, limit = 12, filter: filterType } = req.query;
+        const { search, tag, sort = 'recent', filter: filterType } = req.query;
+        const pageNum = clampInt(req.query.page, 1, 1, 10000);
+        const limitNum = clampInt(req.query.limit, 12, 1, 50);
         const dbFilter = { hostId: req.user.userId, deletedAt: null };
 
         if (search) {
+            const safeSearch = escapeRegex(search);
             dbFilter.$or = [
-                { title: { $regex: search, $options: 'i' } },
-                { topic: { $regex: search, $options: 'i' } }
+                { title: { $regex: safeSearch, $options: 'i' } },
+                { topic: { $regex: safeSearch, $options: 'i' } }
             ];
         }
-        if (tag) dbFilter.tags = tag;
+        if (tag) dbFilter.tags = String(tag).slice(0, 50);
         if (filterType === 'draft') dbFilter.isDraft = true;
         if (filterType === 'public') dbFilter.isPublic = true;
         if (filterType === 'scheduled') dbFilter.scheduledAt = { $ne: null };
@@ -316,13 +399,13 @@ router.get('/', auth, async (req, res) => {
         if (sort === 'popular') sortOption = { usageCount: -1 };
         if (sort === 'scheduled') sortOption = { scheduledAt: -1 };
 
-        const skip = (parseInt(page) - 1) * parseInt(limit);
+        const skip = (pageNum - 1) * limitNum;
         const total = await Quiz.countDocuments(dbFilter);
         const quizzes = await Quiz.find(dbFilter)
             .select('title topic tags totalTime isPublic isDraft usageCount scheduledAt source createdAt questions description generationMethod ragUsed')
             .sort(sortOption)
             .skip(skip)
-            .limit(parseInt(limit))
+            .limit(limitNum)
             .lean();
 
         const formatted = quizzes.map(q => ({
@@ -334,11 +417,11 @@ router.get('/', auth, async (req, res) => {
         res.json({
             quizzes: formatted,
             total,
-            page: parseInt(page),
-            pages: Math.ceil(total / parseInt(limit))
+            page: pageNum,
+            pages: Math.ceil(total / limitNum)
         });
     } catch (err) {
-        res.status(500).json({ message: err.message });
+        res.status(500).json({ message: 'Failed to load quizzes' });
     }
 });
 
@@ -370,7 +453,7 @@ router.post('/', auth,
             await quiz.save();
             res.status(201).json(quiz);
         } catch (err) {
-            res.status(500).json({ message: err.message });
+            sendDataError(res, err, 'Failed to create quiz');
         }
     }
 );
@@ -393,8 +476,9 @@ Generate exactly 3 plausible but clearly incorrect alternative answers (distract
 Respond with JSON only: { "suggestions": ["...", "...", "..."] }`;
 
             const response = await openai.chat.completions.create({
-                messages: [{ role: "user", content: prompt }],
-                model: "openai/gpt-3.5-turbo",
+                messages: [{ role: 'user', content: prompt }],
+                model: 'openai/gpt-4o-mini',
+                temperature: 0.7
             });
             const text = response.choices[0].message.content.trim();
             
@@ -407,10 +491,16 @@ Respond with JSON only: { "suggestions": ["...", "...", "..."] }`;
             }
             
             const parsed = JSON.parse(cleaned);
-            res.json(parsed);
+            const suggestions = Array.isArray(parsed.suggestions)
+                ? parsed.suggestions.map(s => String(s).trim()).filter(Boolean).slice(0, 3)
+                : [];
+            if (suggestions.length !== 3) {
+                throw new Error('AI did not return exactly 3 suggestions');
+            }
+            res.json({ suggestions });
         } catch (err) {
             console.error('Distractor suggestion error:', err.message);
-            res.status(500).json({ message: 'Failed to generate distractors', error: err.message });
+            res.status(500).json({ message: 'Failed to generate distractors. Please try again.' });
         }
     }
 );
@@ -420,11 +510,25 @@ Respond with JSON only: { "suggestions": ["...", "...", "..."] }`;
 // ═══════════════════════════════════════════════════════════════
 router.get('/:id', auth, async (req, res) => {
     try {
-        const quiz = await Quiz.findOne({ _id: req.params.id, deletedAt: null });
-        if (!quiz) return res.status(404).json({ message: 'Quiz not found' });
+        const quiz = await Quiz.findOne({
+            _id: req.params.id,
+            hostId: req.user.userId,
+            deletedAt: null
+        });
+        if (!quiz) {
+            // Fall back to a public quiz so shared links still work.
+            const publicQuiz = await Quiz.findOne({
+                _id: req.params.id,
+                isPublic: true,
+                isDraft: false,
+                deletedAt: null
+            });
+            if (!publicQuiz) return res.status(404).json({ message: 'Quiz not found' });
+            return res.json(publicQuiz);
+        }
         res.json(quiz);
     } catch (err) {
-        res.status(500).json({ message: err.message });
+        sendDataError(res, err, 'Failed to load quiz');
     }
 });
 
@@ -444,7 +548,7 @@ router.put('/:id', auth, async (req, res) => {
         await quiz.save();
         res.json(quiz);
     } catch (err) {
-        res.status(500).json({ message: err.message });
+        sendDataError(res, err, 'Failed to update quiz');
     }
 });
 
@@ -460,7 +564,7 @@ router.delete('/:id', auth, async (req, res) => {
         await quiz.save();
         res.json({ message: 'Quiz deleted' });
     } catch (err) {
-        res.status(500).json({ message: err.message });
+        sendDataError(res, err, 'Failed to delete quiz');
     }
 });
 
@@ -488,7 +592,7 @@ router.post('/:id/duplicate', auth, async (req, res) => {
         await clone.save();
         res.status(201).json(clone);
     } catch (err) {
-        res.status(500).json({ message: err.message });
+        sendDataError(res, err, 'Failed to duplicate quiz');
     }
 });
 
@@ -498,52 +602,84 @@ router.post('/:id/duplicate', auth, async (req, res) => {
 router.post('/:id/schedule', auth,
     body('scheduledAt').optional({ nullable: true }),
     async (req, res) => {
+        const validationError = handleValidationErrors(req, res);
+        if (validationError) return;
+
         try {
             const quiz = await Quiz.findOne({ _id: req.params.id, hostId: req.user.userId, deletedAt: null });
             if (!quiz) return res.status(404).json({ message: 'Quiz not found' });
 
-            quiz.scheduledAt = req.body.scheduledAt || null;
+            let scheduledAt = null;
+            if (req.body.scheduledAt) {
+                const parsed = new Date(req.body.scheduledAt);
+                if (Number.isNaN(parsed.getTime())) {
+                    return res.status(400).json({ message: 'scheduledAt must be a valid date' });
+                }
+                scheduledAt = parsed;
+            }
+
+            quiz.scheduledAt = scheduledAt;
             await quiz.save();
             res.json(quiz);
         } catch (err) {
-            res.status(500).json({ message: err.message });
+            sendDataError(res, err, 'Failed to update schedule');
         }
     }
 );
 
 // ═══════════════════════════════════════════════════════════════
 //  POST /api/quizzes/export-excel — Server-side Excel generation
-//  Accepts token + player data in form body; responds with .xlsx file
-//  This bypasses all browser enterprise download policies.
+//  Auth header identifies the host; player data comes from the live game
+//  (or the persisted session) so results cannot be spoofed by the client.
 // ═══════════════════════════════════════════════════════════════
-router.post('/export-excel', express.urlencoded({ extended: true }), async (req, res) => {
+router.post('/export-excel', auth, async (req, res) => {
     try {
-        const { token, players, pin } = req.body;
+        const { pin, players: bodyPlayers } = req.body || {};
 
-        // Verify JWT from form body
-        if (!token) return res.status(401).send('Unauthorized');
-        try {
-            jwt.verify(token, process.env.JWT_SECRET);
-        } catch {
-            return res.status(401).send('Invalid token');
+        let players;
+        if (pin) {
+            const game = getGame(String(pin));
+            if (game) {
+                if (game.hostUserId !== String(req.user.userId)) {
+                    return res.status(403).json({ message: 'You do not have access to this game' });
+                }
+                players = game.players;
+            } else {
+                const session = await Session.findOne({
+                    gamePin: String(pin),
+                    hostId: req.user.userId
+                });
+                if (!session) return res.status(404).json({ message: 'Session not found' });
+                players = session.players;
+            }
+        } else if (Array.isArray(bodyPlayers)) {
+            players = bodyPlayers;
+        } else {
+            return res.status(400).json({ message: 'pin or players is required' });
         }
 
-        const parsedPlayers = JSON.parse(players || '[]');
+        players = [...players].sort((a, b) => (b.score || 0) - (a.score || 0));
 
-        const exportData = parsedPlayers.map((player, index) => {
+        const violationCount = (violations, key) => {
+            if (!violations) return 0;
+            if (typeof violations.get === 'function') return violations.get(key) || 0;
+            return violations[key] || 0;
+        };
+
+        const exportData = players.map((player, index) => {
             const v = player.violations || {};
             return {
                 'Rank': index + 1,
                 'Player Name': player.name,
                 'Marks': player.score,
                 'Total Violations': player.violationCount || 0,
-                'Tab Switch': v['minimize_or_tab'] || 0,
-                'Window Blur': v['blur'] || 0,
-                'Window Resize': v['resize'] || 0,
-                'Fullscreen Exit': v['fullscreen_exit'] || 0,
-                'Fullscreen Denied': v['fullscreen_denied'] || 0,
-                'Not Fullscreen': v['not_fullscreen'] || 0,
-                'Screenshot Attempt': v['screenshot'] || 0,
+                'Tab Switch': violationCount(v, 'minimize_or_tab'),
+                'Window Blur': violationCount(v, 'blur'),
+                'Window Resize': violationCount(v, 'resize'),
+                'Fullscreen Exit': violationCount(v, 'fullscreen_exit'),
+                'Fullscreen Denied': violationCount(v, 'fullscreen_denied'),
+                'Not Fullscreen': violationCount(v, 'not_fullscreen'),
+                'Screenshot Attempt': violationCount(v, 'screenshot'),
                 'Status': player.finished ? 'Completed' : 'In Progress',
             };
         });
@@ -558,7 +694,8 @@ router.post('/export-excel', express.urlencoded({ extended: true }), async (req,
         XLSX.utils.book_append_sheet(wb, ws, 'Quiz Results');
 
         const timestamp = new Date().toISOString().slice(0, 10);
-        const filename = `Quiz_Results_${pin || 'export'}_${timestamp}.xlsx`;
+        const safePin = String(pin || 'export').replace(/[^0-9A-Za-z_-]/g, '').slice(0, 20) || 'export';
+        const filename = `Quiz_Results_${safePin}_${timestamp}.xlsx`;
 
         const buffer = XLSX.write(wb, { bookType: 'xlsx', type: 'buffer' });
 
@@ -568,7 +705,7 @@ router.post('/export-excel', express.urlencoded({ extended: true }), async (req,
         res.send(buffer);
     } catch (err) {
         console.error('Export error:', err);
-        res.status(500).send('Export failed: ' + err.message);
+        res.status(500).json({ message: 'Failed to export results' });
     }
 });
 

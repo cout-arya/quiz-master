@@ -1,10 +1,26 @@
 const mongoose = require('mongoose');
 
 const QuestionSchema = new mongoose.Schema({
-    text: String,
-    options: [String],
-    correctIndex: Number,
-    timeLimit: { type: Number, default: 20 }
+    text: { type: String, required: true, trim: true },
+    options: {
+        type: [String],
+        required: true,
+        validate: {
+            validator: options => Array.isArray(options)
+                && options.length >= 2
+                && options.length <= 6
+                && options.every(opt => typeof opt === 'string' && opt.trim().length > 0),
+            message: 'Each question needs between 2 and 6 non-empty options'
+        }
+    },
+    correctIndex: { type: Number, required: true, min: 0 },
+    timeLimit: { type: Number, default: 20, min: 1 },
+    difficulty: {
+        type: String,
+        enum: ['easy', 'medium', 'hard'],
+        default: 'medium'
+    },
+    explanation: { type: String, default: '' }
 });
 
 const SourceChunkSchema = new mongoose.Schema({
@@ -13,10 +29,17 @@ const SourceChunkSchema = new mongoose.Schema({
 }, { _id: false });
 
 const QuizSchema = new mongoose.Schema({
-    title: String,
+    title: { type: String, required: true, trim: true },
     topic: String,
-    questions: [QuestionSchema],
-    totalTime: { type: Number, default: 10 },
+    questions: {
+        type: [QuestionSchema],
+        required: true,
+        validate: {
+            validator: questions => Array.isArray(questions) && questions.length >= 1 && questions.length <= 20,
+            message: 'A quiz must contain between 1 and 20 questions'
+        }
+    },
+    totalTime: { type: Number, default: 10, min: 1 },
     createdAt: { type: Date, default: Date.now },
 
     // ─── Quiz Library Fields ───

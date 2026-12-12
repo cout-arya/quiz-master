@@ -3,8 +3,7 @@ const router = express.Router();
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { body, validationResult } = require('express-validator');
-
-const JWT_SECRET = process.env.JWT_SECRET || 'secret_key_change_me';
+const { JWT_SECRET } = require('../config');
 
 // ─── Helper: validation error handler ───
 function handleValidationErrors(req, res) {
@@ -32,7 +31,12 @@ router.post('/register',
             if (err.code === 11000) {
                 return res.status(400).json({ message: 'Username already exists. Please choose another one.' });
             }
-            res.status(400).json({ message: err.message });
+            if (err.name === 'ValidationError') {
+                const first = Object.values(err.errors || {})[0];
+                return res.status(400).json({ message: first?.message || 'Invalid registration data' });
+            }
+            console.error('Register error:', err);
+            res.status(500).json({ message: 'Registration failed' });
         }
     }
 );
@@ -42,6 +46,9 @@ router.post('/login',
     body('username').trim().notEmpty().withMessage('Username is required'),
     body('password').notEmpty().withMessage('Password is required'),
     async (req, res) => {
+        const validationError = handleValidationErrors(req, res);
+        if (validationError) return;
+
         const { username, password } = req.body;
         try {
             const user = await User.findOne({ username });
@@ -51,7 +58,8 @@ router.post('/login',
             const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '7d' });
             res.json({ token, username: user.username });
         } catch (err) {
-            res.status(500).json({ message: err.message });
+            console.error('Login error:', err);
+            res.status(500).json({ message: 'Login failed' });
         }
     }
 );

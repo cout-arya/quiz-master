@@ -1,10 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import QuestionSidebar from '../components/QuestionSidebar';
 import QuestionEditor from '../components/QuestionEditor';
 import TagInput from '../components/TagInput';
-
-const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:5000' : '');
+import { apiUrl, jsonAuthHeaders } from '../lib/api';
 
 function createBlankQuestion() {
     return {
@@ -49,7 +48,7 @@ const QuizBuilder = () => {
     const [aiLoading, setAiLoading] = useState(false);
 
     const token = localStorage.getItem('token');
-    const headers = { 'Authorization': `Bearer ${token}` };
+    const headers = useMemo(() => (token ? { Authorization: `Bearer ${token}` } : {}), [token]);
 
     const showToast = (message, type = 'info') => {
         setToast({ message, type, id: Date.now() });
@@ -60,7 +59,7 @@ const QuizBuilder = () => {
     useEffect(() => {
         if (!id) return;
         setLoading(true);
-        fetch(`${API_URL}/api/quizzes/${id}`, { headers })
+        fetch(apiUrl(`/api/quizzes/${id}`), { headers })
             .then(r => {
                 if (r.status === 401) {
                     localStorage.removeItem('token');
@@ -89,7 +88,7 @@ const QuizBuilder = () => {
             })
             .catch(err => showToast(err.message, 'error'))
             .finally(() => setLoading(false));
-    }, [id]);
+    }, [id, headers, navigate]);
 
     // Question operations
     const addQuestion = () => {
@@ -130,14 +129,27 @@ const QuizBuilder = () => {
             return null;
         }
 
+        const incompleteIndex = questions.findIndex(q =>
+            !q.text.trim()
+            || q.options.length < 2
+            || q.options.some(option => !option.trim())
+            || !Number.isInteger(q.correctIndex)
+            || q.correctIndex < 0
+            || q.correctIndex >= q.options.length
+        );
+        if (incompleteIndex !== -1) {
+            showToast(`Question ${incompleteIndex + 1} needs text, at least two options, and a correct answer`, 'error');
+            return null;
+        }
+
         setSaving(true);
         try {
             const payload = {
                 title: title.trim(),
                 topic: topic.trim(),
                 questions: questions.map(q => ({
-                    text: q.text,
-                    options: q.options,
+                    text: q.text.trim(),
+                    options: q.options.map(option => option.trim()),
                     correctIndex: q.correctIndex,
                     timeLimit: q.timeLimit,
                 })),
@@ -149,7 +161,7 @@ const QuizBuilder = () => {
                 source,
             };
 
-            const url = isEditMode ? `${API_URL}/api/quizzes/${id}` : `${API_URL}/api/quizzes`;
+            const url = isEditMode ? apiUrl(`/api/quizzes/${id}`) : apiUrl('/api/quizzes');
             const method = isEditMode ? 'PUT' : 'POST';
 
             const res = await fetch(url, {
@@ -190,9 +202,9 @@ const QuizBuilder = () => {
 
     // AI Distractor suggestion
     const handleSuggestDistractors = async (questionText, correctAnswer) => {
-        const res = await fetch(`${API_URL}/api/quizzes/suggest-distractors`, {
+        const res = await fetch(apiUrl('/api/quizzes/suggest-distractors'), {
             method: 'POST',
-            headers: { ...headers, 'Content-Type': 'application/json' },
+            headers: jsonAuthHeaders(),
             body: JSON.stringify({ questionText, correctAnswer }),
         });
         if (!res.ok) throw new Error('Failed to get suggestions');
@@ -214,14 +226,14 @@ const QuizBuilder = () => {
             if (aiTopic) formData.append('topic', aiTopic);
             if (aiFile) formData.append('pdf', aiFile);
 
-            const res = await fetch(`${API_URL}/api/quizzes/generate`, {
+            const res = await fetch(apiUrl('/api/quizzes/generate'), {
                 method: 'POST',
                 headers: { 'Authorization': `Bearer ${token}` },
                 body: formData,
             });
             if (!res.ok) {
                 const err = await res.json();
-                throw new Error(`${err.message}: ${err.error || 'Unknown API error'}`);
+                throw new Error(err.message || 'Generation failed');
             }
             const quiz = await res.json();
 

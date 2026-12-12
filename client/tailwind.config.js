@@ -9,6 +9,10 @@ export default {
             colors: {
                 background: "#0c1222",
                 surface: "#162032",
+                surfaceContainer: "#1a2437",
+                surfaceContainerLow: "#1e293b",
+                onSurface: "#e2e8f0",
+                onSurfaceVariant: "#94a3b8",
                 primary: "#0ea5e9",    // Sky 500 — clean, professional blue
                 secondary: "#06b6d4",  // Cyan 500
                 accent: "#14b8a6",     // Teal 500

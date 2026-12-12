@@ -28,7 +28,7 @@ const PlayerResultSchema = new mongoose.Schema({
 const SessionSchema = new mongoose.Schema({
     quizId: { type: mongoose.Schema.Types.ObjectId, ref: 'Quiz', required: true },
     hostId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
-    gamePin: { type: String, required: true, unique: true, index: true },
+    gamePin: { type: String, required: true, unique: true },
     status: {
         type: String,
         enum: ['lobby', 'active', 'completed'],
@@ -42,6 +42,5 @@ const SessionSchema = new mongoose.Schema({
 });
 
 SessionSchema.index({ hostId: 1, status: 1 });
-SessionSchema.index({ gamePin: 1 });
 
 module.exports = mongoose.model('Session', SessionSchema);

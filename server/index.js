@@ -4,8 +4,7 @@ const mongoose = require('mongoose');
 require('dotenv').config();
 
 const app = require('./app');
-
-const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
+const { CLIENT_URL } = require('./config');
 
 const server = http.createServer(app);
 const io = new Server(server, {

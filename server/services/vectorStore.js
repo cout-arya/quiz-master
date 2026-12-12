@@ -25,7 +25,11 @@ class QuizVectorStore {
         }
 
         for (let i = 0; i < chunks.length; i++) {
-            this.vectors.push(embeddings[i]);
+            const vector = embeddings[i];
+            if (!vector || vector.length !== this.dimension) {
+                throw new Error(`Embedding ${i + 1} has dimension ${vector?.length ?? 0}, expected ${this.dimension}`);
+            }
+            this.vectors.push(vector);
             this.metadata.push({
                 text: chunks[i].text,
                 chunkIndex: chunks[i].chunkIndex,

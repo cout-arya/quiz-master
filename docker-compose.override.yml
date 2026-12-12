@@ -6,6 +6,6 @@ services:
     volumes:
       - ./server:/app
       - /app/node_modules
-    command: ["npx", "nodemon", "index.js"]
+    command: ["node", "index.js"]
     environment:
       - NODE_ENV=development

@@ -1,8 +1,25 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useLocation, useNavigate } from 'react-router-dom';
-import { useSocket } from '../context/SocketContext';
+import { useSocket } from '../context/useSocket';
 import { Document, Packer, Paragraph, TextRun, HeadingLevel, AlignmentType } from 'docx';
 import { saveAs } from 'file-saver';
+
+function exitFullscreen() {
+    const isFullscreen = document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement;
+    if (isFullscreen) {
+        if (document.exitFullscreen) {
+            document.exitFullscreen().catch(() => {});
+        } else if (document.webkitExitFullscreen) {
+            document.webkitExitFullscreen();
+        } else if (document.msExitFullscreen) {
+            document.msExitFullscreen();
+        }
+    }
+}
+
+function isInFullscreen() {
+    return !!(document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement);
+}
 
 
 const PlayerGame = () => {
@@ -17,44 +34,74 @@ const PlayerGame = () => {
     const [answered, setAnswered] = useState(false);
     const [result, setResult] = useState(null);
     const [waiting, setWaiting] = useState(false);
-    const [minutes, setMinutes] = useState(0);
-    const [seconds, setSeconds] = useState(0);
+    const [deadline, setDeadline] = useState(null);
+    const [remaining, setRemaining] = useState(0);
     const [timeUp, setTimeUp] = useState(false);
 
     // Fullscreen state
     const [gamePaused, setGamePaused] = useState(false);
     const [showFullscreenWarning, setShowFullscreenWarning] = useState(false);
-    const [fullscreenConsent, setFullscreenConsent] = useState(false);
     const fullscreenRequested = useRef(false);
 
     // Anti-cheat state
     const [isPageBlurred, setIsPageBlurred] = useState(false);
 
     const gameActive = status === 'active' && !timeUp;
+    const [playerName] = useState(() => (
+        location.state?.name
+        || sessionStorage.getItem(`quiz_player_name_${pin}`)
+        || 'Guest'
+    ));
+
+    const violationCooldowns = useRef({});
 
     const recordViolation = React.useCallback((type) => {
         const now = Date.now();
-        if (window._lastViolationType === type && now - (window._lastViolationTime || 0) < 1000) return;
-        window._lastViolationTime = now;
-        window._lastViolationType = type;
+        // Collapse repeated events (e.g. the 3s fullscreen poll) into one
+        // violation per type per 5 seconds.
+        if (now - (violationCooldowns.current[type] || 0) < 5000) return;
+        violationCooldowns.current[type] = now;
         if (socket && pin) {
             socket.emit('player_violation', { pin, type });
         }
     }, [socket, pin]);
 
+    // ─── Rejoin after a refresh using the persisted playerId ───
+    useEffect(() => {
+        if (!socket || !pin) return;
+
+        const storedName = sessionStorage.getItem(`quiz_player_name_${pin}`) || location.state?.name;
+        const storedId = sessionStorage.getItem(`quiz_player_id_${pin}`);
+        if (!storedName) return;
+
+        sessionStorage.setItem(`quiz_player_name_${pin}`, storedName);
+        socket.emit('join_game', {
+            pin,
+            name: storedName,
+            playerId: storedId || undefined,
+        });
+    }, [socket, pin, location.state]);
+
     // ─── Socket Events ───
     useEffect(() => {
         if (!socket) return;
-        socket.on('game_started', ({ totalTime }) => {
+        socket.on('game_started', ({ totalTime, startedAt, deadline: serverDeadline }) => {
+            const effectiveDeadline = serverDeadline || ((startedAt || Date.now()) + (totalTime || 10) * 60 * 1000);
+            setDeadline(effectiveDeadline);
+            setRemaining(Math.max(0, Math.round((effectiveDeadline - Date.now()) / 1000)));
             setStatus('ready');
-            setMinutes(totalTime || 10);
-            setSeconds(0);
         });
         socket.on('new_question', (q) => { setQuestion(q); setAnswered(false); setResult(null); setWaiting(false); });
         socket.on('answer_result', (res) => { setResult(res); setWaiting(true); });
         socket.on('game_over', ({ score, quiz }) => {
             setStatus('finished');
             setResult({ score, quiz });
+            exitFullscreen();
+        });
+        socket.on('time_up', () => {
+            setRemaining(0);
+            setTimeUp(true);
+            setStatus('finished');
             exitFullscreen();
         });
         socket.on('error', ({ message }) => {
@@ -72,21 +119,30 @@ const PlayerGame = () => {
             socket.off('new_question');
             socket.off('answer_result');
             socket.off('game_over');
+            socket.off('time_up');
             socket.off('error');
         };
-    }, [socket]);
+    }, [socket, navigate]);
 
-    // ─── Timer ───
+    // ─── Timer (server deadline; pausing does not stop the exam clock) ───
     useEffect(() => {
-        if (status === 'active' && !timeUp && !gamePaused) {
-            const interval = setInterval(() => {
-                if (seconds > 0) setSeconds(p => p - 1);
-                else if (minutes > 0) { setMinutes(p => p - 1); setSeconds(59); }
-                else { clearInterval(interval); setTimeUp(true); setStatus('finished'); exitFullscreen(); }
-            }, 1000);
-            return () => clearInterval(interval);
-        }
-    }, [status, timeUp, minutes, seconds, gamePaused]);
+        if (status !== 'active' || timeUp || !deadline) return;
+
+        const interval = setInterval(() => {
+            const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+            setRemaining(left);
+            if (left === 0) {
+                setTimeUp(true);
+                setStatus('finished');
+                exitFullscreen();
+            }
+        }, 1000);
+
+        return () => clearInterval(interval);
+    }, [status, timeUp, deadline]);
+
+    const minutes = Math.floor(remaining / 60);
+    const seconds = remaining % 60;
 
     // ─── Browser Navigation Lock (Reload/Back/Forward) ───
     useEffect(() => {
@@ -125,41 +181,6 @@ const PlayerGame = () => {
     // ═══════════════════════════════════════════════
     //  FULLSCREEN ENFORCEMENT
     // ═══════════════════════════════════════════════
-    const requestFullscreen = async () => {
-        try {
-            const elem = document.documentElement;
-            if (elem.requestFullscreen) {
-                await elem.requestFullscreen();
-            } else if (elem.webkitRequestFullscreen) {
-                await elem.webkitRequestFullscreen();
-            } else if (elem.msRequestFullscreen) {
-                await elem.msRequestFullscreen();
-            }
-            fullscreenRequested.current = true;
-        } catch (err) {
-            console.error("Fullscreen error:", err);
-            // Browser denied fullscreen — flag as soft violation
-            recordViolation('fullscreen_denied');
-        }
-    };
-
-    const exitFullscreen = () => {
-        const isFullscreen = document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement;
-        if (isFullscreen) {
-            if (document.exitFullscreen) {
-                document.exitFullscreen().catch(() => {});
-            } else if (document.webkitExitFullscreen) {
-                document.webkitExitFullscreen();
-            } else if (document.msExitFullscreen) {
-                document.msExitFullscreen();
-            }
-        }
-    };
-
-    const isInFullscreen = () => {
-        return !!(document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement);
-    };
-
     useEffect(() => {
         const handleFullscreenChange = () => {
             const fullscreen = isInFullscreen();
@@ -177,7 +198,7 @@ const PlayerGame = () => {
             document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
             document.removeEventListener('MSFullscreenChange', handleFullscreenChange);
         }
-    }, [gameActive, socket, pin]);
+    }, [gameActive, recordViolation]);
 
     // ─── Periodic fullscreen check — emit violation if not fullscreen ───
     useEffect(() => {
@@ -232,7 +253,6 @@ const PlayerGame = () => {
                     : Promise.reject(new Error('Fullscreen API not supported'));
 
         // Always start the quiz
-        setFullscreenConsent(true);
         setStatus('active');
 
         Promise.resolve(fsPromise)
@@ -247,14 +267,10 @@ const PlayerGame = () => {
     // ═══════════════════════════════════════════════
     useEffect(() => {
         const hideScreen = () => {
-            const root = document.getElementById('root');
-            if (root) root.style.opacity = '0';
             setIsPageBlurred(true);
         };
 
         const showScreen = () => {
-            const root = document.getElementById('root');
-            if (root) root.style.opacity = '1';
             setIsPageBlurred(false);
         };
 
@@ -295,16 +311,17 @@ const PlayerGame = () => {
             window.removeEventListener('keyup', handleKeys);
             window.removeEventListener('keydown', handleKeys);
         };
-    }, [socket, pin]);
+    }, [recordViolation]);
 
     // ─── Actions ───
     const submitAnswer = (index) => {
+        if (!socket) return;
         if (!answered && !waiting && !timeUp && !gamePaused) {
             socket.emit('submit_answer', { pin, answerIndex: index });
             setAnswered(true);
         }
     };
-    const nextQuestion = () => { socket.emit('request_next_question', { pin }); };
+    const nextQuestion = () => { if (socket) socket.emit('request_next_question', { pin }); };
     const preventCopy = (e) => { e.preventDefault(); return false; };
 
     const downloadSolutions = async () => {
@@ -343,9 +360,9 @@ const PlayerGame = () => {
                         <div className="w-20 h-20 mx-auto mb-6 rounded-2xl bg-yellow-500/10 border border-yellow-500/20 flex items-center justify-center">
                             <svg className="w-10 h-10 text-yellow-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 5.25v13.5m-7.5-13.5v13.5" /></svg>
                         </div>
-                        <h2 className="text-3xl sm:text-4xl font-black text-yellow-400 mb-3">Quiz Paused</h2>
+                        <h2 className="text-3xl sm:text-4xl font-black text-yellow-400 mb-3">Fullscreen Required</h2>
                         <p className="text-gray-300 mb-2">You exited fullscreen.</p>
-                        <p className="text-gray-500 text-sm mb-8">Return to fullscreen to continue your quiz. This violation has been logged.</p>
+                        <p className="text-gray-500 text-sm mb-8">Return to fullscreen to continue. The exam clock is still running and this violation has been logged.</p>
                         <button
                             onClick={handleReturnToFullscreen}
                             className="btn-primary px-8 py-4 text-lg shadow-2xl shadow-primary/30 flex items-center justify-center gap-2 mx-auto"
@@ -375,7 +392,7 @@ const PlayerGame = () => {
                 <div className="flex justify-between items-center mb-6">
                     <div className="flex items-center gap-2 px-4 py-2 bg-white/10 rounded-full border border-white/10">
                         <span className="w-2 h-2 rounded-full bg-green-400" />
-                        <span className="font-bold text-sm tracking-wide">{location.state?.name || 'Guest'}</span>
+                        <span className="font-bold text-sm tracking-wide">{playerName}</span>
                     </div>
                     {status === 'active' && (
                         <div className={`px-4 py-2 rounded-full border font-mono font-bold transition-colors ${

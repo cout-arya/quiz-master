@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { apiUrl } from '../lib/api';
 
 const HostLogin = () => {
     const [username, setUsername] = useState('');
@@ -18,8 +19,7 @@ const HostLogin = () => {
         const endpoint = isLogin ? '/api/auth/login' : '/api/auth/register';
 
         try {
-            const apiUrl = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:5000' : '');
-            const res = await fetch(`${apiUrl}${endpoint}`, {
+            const res = await fetch(apiUrl(endpoint), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ username, password })

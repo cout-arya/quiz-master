@@ -1,10 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { useSocket } from '../context/SocketContext';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { useSocket } from '../context/useSocket';
 import { useNavigate, useLocation } from 'react-router-dom';
 import QuizCard from '../components/QuizCard';
 import ScheduleModal from '../components/ScheduleModal';
-
-const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:5000' : '');
+import { apiUrl, jsonAuthHeaders, downloadBlob } from '../lib/api';
 
 const HostDashboard = () => {
     const socket = useSocket();
@@ -32,36 +31,57 @@ const HostDashboard = () => {
     const [isGenerating, setIsGenerating] = useState(false);
 
     // ─── Live Session State ───
-    const [quiz, setQuiz] = useState(null);
     const [pin, setPin] = useState(null);
     const [players, setPlayers] = useState([]);
     const [gameStatus, setGameStatus] = useState('idle');
     const [notifications, setNotifications] = useState([]);
     const [showEndSessionModal, setShowEndSessionModal] = useState(false);
-    const [minutes, setMinutes] = useState(0);
-    const [seconds, setSeconds] = useState(0);
+    const [deadline, setDeadline] = useState(null);
+    const [remaining, setRemaining] = useState(0);
     const [timeUp, setTimeUp] = useState(false);
 
     const token = localStorage.getItem('token');
-    const headers = { 'Authorization': `Bearer ${token}` };
+    const headers = useMemo(() => (token ? { Authorization: `Bearer ${token}` } : {}), [token]);
 
     // ─── Auto-launch from QuizBuilder ───
     useEffect(() => {
-        if (location.state?.launchQuizId) {
-            const quizId = location.state.launchQuizId;
-            // Clear the state so it doesn't re-trigger
-            window.history.replaceState({}, document.title);
-            // Fetch quiz and auto-launch
-            fetch(`${API_URL}/api/quizzes/${quizId}`, { headers })
-                .then(r => r.json())
-                .then(data => {
-                    setQuiz(data);
-                    setActiveTab('live');
-                    if (socket) socket.emit('create_game', { quizId: data._id });
-                })
-                .catch(console.error);
-        }
-    }, [location.state, socket]);
+        if (!location.state?.launchQuizId) return;
+
+        const quizId = location.state.launchQuizId;
+        // Clear the state so it doesn't re-trigger
+        window.history.replaceState({}, document.title);
+
+        const launch = async () => {
+            try {
+                const res = await fetch(apiUrl(`/api/quizzes/${quizId}`), { headers });
+                if (!res.ok) throw new Error('Failed to load quiz');
+                const quiz = await res.json();
+
+                setActiveTab('live');
+
+                // Persist the session first so the end/export/report endpoints
+                // can find it, then hand the PIN to the socket game engine.
+                const sessionRes = await fetch(apiUrl('/api/sessions/start'), {
+                    method: 'POST',
+                    headers: jsonAuthHeaders(),
+                    body: JSON.stringify({ quizId: quiz._id }),
+                });
+                const session = sessionRes.ok ? await sessionRes.json() : null;
+
+                if (socket) {
+                    socket.emit('create_game', {
+                        quizId: quiz._id,
+                        customPin: session?.gamePin,
+                        token,
+                    });
+                }
+            } catch (err) {
+                console.error('Auto-launch failed:', err);
+            }
+        };
+
+        launch();
+    }, [location.state, socket, headers, token]);
 
     // ─── Library Fetch ───
     const fetchQuizzes = useCallback(async (page = 1, append = false) => {
@@ -75,7 +95,7 @@ const HostDashboard = () => {
             if (quizSearch) params.set('search', quizSearch);
             if (quizFilter !== 'all') params.set('filter', quizFilter);
 
-            const res = await fetch(`${API_URL}/api/quizzes?${params}`, { headers });
+            const res = await fetch(apiUrl(`/api/quizzes?${params}`), { headers });
             
             if (res.status === 401) {
                 localStorage.removeItem('token');
@@ -98,13 +118,13 @@ const HostDashboard = () => {
         } finally {
             setLibraryLoading(false);
         }
-    }, [quizSearch, quizFilter, quizSort, token]);
+    }, [quizSearch, quizFilter, quizSort, headers, navigate]);
 
     useEffect(() => {
         if (activeTab === 'library') {
             fetchQuizzes(1);
         }
-    }, [activeTab, quizSearch, quizFilter, quizSort]);
+    }, [activeTab, fetchQuizzes]);
 
     // ─── Debounced search ───
     const [searchInput, setSearchInput] = useState('');
@@ -113,28 +133,36 @@ const HostDashboard = () => {
         return () => clearTimeout(t);
     }, [searchInput]);
 
-    // ─── Live Session Timer ───
+    // ─── Live Session Timer (server-owned deadline) ───
     useEffect(() => {
-        if (gameStatus === 'active' && !timeUp) {
-            const interval = setInterval(() => {
-                if (seconds > 0) setSeconds(p => p - 1);
-                else if (minutes > 0) { setMinutes(p => p - 1); setSeconds(59); }
-                else { clearInterval(interval); setTimeUp(true); }
-            }, 1000);
-            return () => clearInterval(interval);
-        }
-    }, [gameStatus, timeUp, minutes, seconds]);
+        if (gameStatus !== 'active' || !deadline) return;
+
+        const interval = setInterval(() => {
+            const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+            setRemaining(left);
+            if (left === 0) setTimeUp(true);
+        }, 1000);
+
+        return () => clearInterval(interval);
+    }, [gameStatus, deadline]);
+
+    const minutes = Math.floor(remaining / 60);
+    const seconds = remaining % 60;
 
     // ─── Socket Events ───
     useEffect(() => {
         if (!socket) return;
         socket.on('game_created', ({ pin }) => { setPin(pin); setGameStatus('lobby'); });
-        socket.on('player_joined', ({ players }) => setPlayers(players));
-        socket.on('game_started', ({ totalTime }) => {
+        socket.on('game_started', ({ totalTime, startedAt, deadline: serverDeadline }) => {
+            const effectiveDeadline = serverDeadline || ((startedAt || Date.now()) + (totalTime || 10) * 60 * 1000);
             setGameStatus('active');
-            setMinutes(totalTime || 10);
-            setSeconds(0);
+            setDeadline(effectiveDeadline);
+            setRemaining(Math.max(0, Math.round((effectiveDeadline - Date.now()) / 1000)));
             setTimeUp(false);
+        });
+        socket.on('time_up', () => {
+            setRemaining(0);
+            setTimeUp(true);
         });
         socket.on('update_dashboard', ({ players, lastViolation }) => {
             setPlayers(players);
@@ -155,16 +183,15 @@ const HostDashboard = () => {
                 setTimeout(() => setNotifications(prev => prev.filter(n => n.id !== newNote.id)), 5000);
             }
         });
-        socket.on('snapshot_captured', ({ playerName, timestamp, snapshotCount }) => {
-            // Update player snapshot count in local state
-            setPlayers(prev => prev.map(p =>
-                p.name === playerName ? { ...p, snapshotCount } : p
-            ));
+        socket.on('error', ({ message }) => {
+            if (message) alert(message);
         });
         return () => {
-            socket.off('game_created'); socket.off('player_joined');
-            socket.off('game_started'); socket.off('update_dashboard');
-            socket.off('snapshot_captured');
+            socket.off('game_created');
+            socket.off('game_started');
+            socket.off('time_up');
+            socket.off('update_dashboard');
+            socket.off('error');
         };
     }, [socket]);
 
@@ -179,7 +206,7 @@ const HostDashboard = () => {
             if (topic) formData.append('topic', topic);
             if (file) formData.append('pdf', file);
 
-            const res = await fetch(`${API_URL}/api/quizzes/generate`, {
+            const res = await fetch(apiUrl('/api/quizzes/generate'), {
                 method: 'POST',
                 headers: { 'Authorization': `Bearer ${token}` },
                 body: formData,
@@ -199,39 +226,32 @@ const HostDashboard = () => {
     };
 
     const handleLaunch = async (q) => {
-        setQuiz(q);
         setActiveTab('live');
         
         // Call API to create session in DB
         try {
-            const res = await fetch(`${API_URL}/api/sessions/start`, {
+            const res = await fetch(apiUrl('/api/sessions/start'), {
                 method: 'POST',
-                headers: { ...headers, 'Content-Type': 'application/json' },
+                headers: jsonAuthHeaders(),
                 body: JSON.stringify({ quizId: q._id })
             });
+            if (!res.ok) throw new Error('Failed to create session');
             const data = await res.json();
             
             // Pass the generated pin to the socket
-            if (socket) socket.emit('create_game', { quizId: q._id, customPin: data.gamePin });
+            if (socket) socket.emit('create_game', { quizId: q._id, customPin: data.gamePin, token });
         } catch (e) {
             console.error('Failed to create session:', e);
             // Fallback to socket only if API fails
-            if (socket) socket.emit('create_game', { quizId: q._id });
+            if (socket) socket.emit('create_game', { quizId: q._id, token });
         }
-
-        // Increment usage count
-        fetch(`${API_URL}/api/quizzes/${q._id}`, {
-            method: 'PUT',
-            headers: { ...headers, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ usageCount: (q.usageCount || 0) + 1, isDraft: false }),
-        }).catch(console.error);
     };
 
     const handleEdit = (q) => navigate(`/host/quiz-builder/${q._id}`);
 
     const handleDuplicate = async (q) => {
         try {
-            const res = await fetch(`${API_URL}/api/quizzes/${q._id}/duplicate`, { method: 'POST', headers });
+            const res = await fetch(apiUrl(`/api/quizzes/${q._id}/duplicate`), { method: 'POST', headers });
             if (res.ok) fetchQuizzes(1);
         } catch (err) { console.error(err); }
     };
@@ -245,7 +265,7 @@ const HostDashboard = () => {
     const confirmDelete = async () => {
         if (!deleteModal) return;
         try {
-            const res = await fetch(`${API_URL}/api/quizzes/${deleteModal._id}`, { method: 'DELETE', headers });
+            const res = await fetch(apiUrl(`/api/quizzes/${deleteModal._id}`), { method: 'DELETE', headers });
             if (res.ok) {
                 fetchQuizzes(1);
             } else {
@@ -258,9 +278,9 @@ const HostDashboard = () => {
 
     const handleTogglePublic = async (q) => {
         try {
-            await fetch(`${API_URL}/api/quizzes/${q._id}`, {
+            await fetch(apiUrl(`/api/quizzes/${q._id}`), {
                 method: 'PUT',
-                headers: { ...headers, 'Content-Type': 'application/json' },
+                headers: jsonAuthHeaders(),
                 body: JSON.stringify({ isPublic: !q.isPublic }),
             });
             fetchQuizzes(1);
@@ -272,53 +292,44 @@ const HostDashboard = () => {
     const handleScheduleSubmit = async (dateString) => {
         if (!scheduleModal) return;
         try {
-            await fetch(`${API_URL}/api/quizzes/${scheduleModal._id}/schedule`, {
+            await fetch(apiUrl(`/api/quizzes/${scheduleModal._id}/schedule`), {
                 method: 'POST',
-                headers: { ...headers, 'Content-Type': 'application/json' },
+                headers: jsonAuthHeaders(),
                 body: JSON.stringify({ scheduledAt: dateString }),
             });
             fetchQuizzes(1);
         } catch (err) { console.error(err); }
     };
 
-    const startGame = () => { if (socket && pin) socket.emit('start_game', { pin }); };
+    const startGame = () => {
+        if (socket && pin) socket.emit('start_game', { pin, token });
+    };
     const sortedPlayers = [...players].sort((a, b) => b.score - a.score);
     const handleLogout = () => { localStorage.removeItem('token'); navigate('/'); };
 
-    const exportToExcel = () => {
-        if (players.length === 0) return;
-        // POST player data to server — server sends back the .xlsx with
-        // Content-Disposition: attachment, which works in ALL browsers
-        // including enterprise-managed Chrome where JS download tricks fail.
-        const form = document.createElement('form');
-        form.method = 'POST';
-        form.action = `${API_URL}/api/quizzes/export-excel`;
-        form.style.display = 'none';
-
-        const addField = (name, value) => {
-            const input = document.createElement('input');
-            input.type = 'hidden';
-            input.name = name;
-            input.value = value;
-            form.appendChild(input);
-        };
-
-        addField('token', token);
-        addField('players', JSON.stringify(sortedPlayers));
-        addField('pin', pin || 'export');
-
-        document.body.appendChild(form);
-        form.submit();
-        setTimeout(() => document.body.removeChild(form), 1000);
+    const exportToExcel = async () => {
+        if (!pin) return;
+        try {
+            // The server owns the player data for this PIN, so the export
+            // cannot be altered by the browser.
+            const res = await fetch(apiUrl('/api/quizzes/export-excel'), {
+                method: 'POST',
+                headers: jsonAuthHeaders(),
+                body: JSON.stringify({ pin }),
+            });
+            await downloadBlob(res, `Quiz_Results_${pin}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+        } catch (err) {
+            console.error('Excel export error:', err);
+            alert(err.message);
+        }
     };
 
     const handleEndSessionAPI = async () => {
         if (!pin) return;
         try {
-            await fetch(`${API_URL}/api/sessions/${pin}/end`, {
+            await fetch(apiUrl(`/api/sessions/${pin}/end`), {
                 method: 'POST',
-                headers: { ...headers, 'Content-Type': 'application/json' },
-                body: JSON.stringify({ players: sortedPlayers })
+                headers: jsonAuthHeaders(),
             });
         } catch (err) {
             console.error('Failed to end session:', err);
@@ -330,15 +341,33 @@ const HostDashboard = () => {
         window.location.reload(); 
     };
     const exportAndEndSession = async () => { 
-        exportToExcel(); 
+        await exportToExcel();
         await handleEndSessionAPI();
         setTimeout(() => window.location.reload(), 500); 
     };
 
     // ─── Get violation breakdown for a player ───
+    const violationLabels = {
+        minimize_or_tab: 'tab switch',
+        blur: 'blur',
+        resize: 'resize',
+        fullscreen_exit: 'fullscreen exit',
+        fullscreen_denied: 'fullscreen denied',
+        not_fullscreen: 'not fullscreen',
+        screenshot: 'screenshot',
+        webcam_denied: 'webcam denied',
+        other: 'other',
+    };
+
     const getViolationTooltip = (player) => {
         if (!player.violationCount) return '';
-        return `Violations: ${player.violationCount}`;
+        const breakdown = Object.entries(player.violations || {})
+            .filter(([, count]) => count > 0)
+            .map(([type, count]) => `${violationLabels[type] || type}: ${count}`)
+            .join(', ');
+        return breakdown
+            ? `Violations (${player.violationCount}): ${breakdown}`
+            : `Violations: ${player.violationCount}`;
     };
 
     // ─── Filter chips ───
@@ -655,8 +684,8 @@ const HostDashboard = () => {
                                             </button>
                                             <button
                                                 onClick={() => {
-                                                    fetch(`${API_URL}/api/sessions/${pin}/report/pdf`, {
-                                                        headers: { 'Authorization': `Bearer ${token}` }
+                                                    fetch(apiUrl(`/api/sessions/${pin}/report/pdf`), {
+                                                        headers
                                                     })
                                                     .then(res => {
                                                         if (!res.ok) throw new Error('Report not available');
@@ -787,12 +816,14 @@ const HostDashboard = () => {
             )}
 
             {/* ─── Schedule Modal ─── */}
-            <ScheduleModal
-                isOpen={!!scheduleModal}
-                onClose={() => setScheduleModal(null)}
-                currentDate={scheduleModal?.scheduledAt}
-                onSchedule={handleScheduleSubmit}
-            />
+            {scheduleModal && (
+                <ScheduleModal
+                    isOpen
+                    currentDate={scheduleModal?.scheduledAt}
+                    onSchedule={handleScheduleSubmit}
+                    onClose={() => setScheduleModal(null)}
+                />
+            )}
 
             {/* ─── Delete Confirmation Modal ─── */}
             {deleteModal && (

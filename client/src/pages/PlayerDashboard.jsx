@@ -1,8 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useSocket } from '../context/SocketContext';
-
-const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:5000' : '');
+import { useSocket } from '../context/useSocket';
+import { apiUrl } from '../lib/api';
 
 const PlayerDashboard = () => {
     const navigate = useNavigate();
@@ -11,12 +10,12 @@ const PlayerDashboard = () => {
     const [pin, setPin] = useState('');
     const [scheduledQuizzes, setScheduledQuizzes] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [now, setNow] = useState(Date.now());
+    const [now, setNow] = useState(() => Date.now());
     const [showInfoModal, setShowInfoModal] = useState(null);
 
     // Fetch scheduled public quizzes
     useEffect(() => {
-        fetch(`${API_URL}/api/quizzes/scheduled/public`)
+        fetch(apiUrl('/api/quizzes/scheduled/public'))
             .then(r => r.ok ? r.json() : [])
             .then(data => setScheduledQuizzes(data))
             .catch(() => setScheduledQuizzes([]))
@@ -31,15 +30,31 @@ const PlayerDashboard = () => {
 
     const joinGame = (e) => {
         e.preventDefault();
-        if (name && pin && socket) {
-            socket.emit('join_game', { pin, name });
-            socket.once('joined_game', ({ pin: joinedPin }) => {
-                navigate(`/game/${joinedPin}`, { state: { name } });
-            });
-            socket.once('error', (err) => {
-                alert(err.message);
-            });
-        }
+        const cleanPin = pin.trim();
+        const cleanName = name.trim();
+        if (!cleanName || !cleanPin || !socket) return;
+
+        const onJoined = ({ pin: joinedPin, playerId }) => {
+            socket.off('error', onError);
+            const targetPin = joinedPin || cleanPin;
+            sessionStorage.setItem(`quiz_player_name_${targetPin}`, cleanName);
+            if (playerId) sessionStorage.setItem(`quiz_player_id_${targetPin}`, playerId);
+            navigate(`/game/${targetPin}`, { state: { name: cleanName } });
+        };
+        const onError = (err) => {
+            socket.off('joined_game', onJoined);
+            alert(err.message);
+        };
+
+        socket.once('joined_game', onJoined);
+        socket.once('error', onError);
+        socket.emit('join_game', {
+            pin: cleanPin,
+            name: cleanName,
+            // Re-attach to the same player record when this browser already
+            // joined this PIN (refresh / accidental double-submit).
+            playerId: sessionStorage.getItem(`quiz_player_id_${cleanPin}`) || undefined,
+        });
     };
 
     const formatCountdown = (scheduledAt) => {

@@ -100,14 +100,12 @@ To ensure fair play and exam integrity, the application strictly monitors player
    ```
 
 3. **Environment Setup**
-   Create a `.env` file in the `server` directory:
-   ```env
-   PORT=5000
-   MONGODB_URI=your_mongodb_connection_string
-   OPENAI_API_KEY=your_openai_api_key
-   JWT_SECRET=your_jwt_secret
-   CLIENT_URL=http://localhost:5173
+   ```bash
+   cp server/.env.example server/.env
+   # then fill in MONGODB_URI, OPENAI_API_KEY and a strong JWT_SECRET
    ```
+   The client talks to the API through Vite's same-origin proxy in development,
+   so `client/.env` is optional (see `client/.env.example`).
 
 4. **Run the Application**
    ```bash
@@ -201,9 +199,11 @@ GitHub Actions workflows are configured for:
 |----------|-------------|----------|
 | `PORT` | Server port (default: 5000) | No |
 | `MONGODB_URI` | MongoDB connection string | Yes |
-| `JWT_SECRET` | Secret for JWT signing | Yes |
-| `OPENAI_API_KEY` | OpenAI/OpenRouter API key | Yes |
+| `JWT_SECRET` | Secret for JWT signing. Must be strong in production; the server refuses to boot with the placeholder value | Yes |
+| `OPENAI_API_KEY` | OpenRouter/OpenAI API key | Yes |
+| `OPENAI_BASE_URL` | OpenAI-compatible base URL (default: `https://openrouter.ai/api/v1`) | No |
 | `CLIENT_URL` | Frontend URL for CORS (default: http://localhost:5173) | No |
+| `VITE_API_URL` | Optional client API origin. Leave empty to use same-origin `/api` | No |
 | `NODE_ENV` | Environment mode (production/development/test) | No |
 
 ---

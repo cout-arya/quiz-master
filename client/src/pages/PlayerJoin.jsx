@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useSocket } from '../context/SocketContext';
+import { useSocket } from '../context/useSocket';
 
 const PlayerJoin = () => {
     const [name, setName] = useState('');
@@ -10,17 +10,31 @@ const PlayerJoin = () => {
 
     const joinGame = (e) => {
         e.preventDefault();
-        if (name && pin) {
-            if (socket) {
-                socket.emit('join_game', { pin, name });
-                socket.once('joined_game', ({ pin }) => {
-                    navigate(`/game/${pin}`, { state: { name } });
-                });
-                socket.once('error', (err) => {
-                    alert(err.message);
-                });
-            }
-        }
+        const cleanPin = pin.trim();
+        const cleanName = name.trim();
+        if (!cleanName || !cleanPin || !socket) return;
+
+        const onJoined = ({ pin: joinedPin, playerId }) => {
+            socket.off('error', onError);
+            const targetPin = joinedPin || cleanPin;
+            sessionStorage.setItem(`quiz_player_name_${targetPin}`, cleanName);
+            if (playerId) sessionStorage.setItem(`quiz_player_id_${targetPin}`, playerId);
+            navigate(`/game/${targetPin}`, { state: { name: cleanName } });
+        };
+        const onError = (err) => {
+            socket.off('joined_game', onJoined);
+            alert(err.message);
+        };
+
+        socket.once('joined_game', onJoined);
+        socket.once('error', onError);
+        socket.emit('join_game', {
+            pin: cleanPin,
+            name: cleanName,
+            // Re-attach to the same player record when this browser already
+            // joined this PIN (refresh / accidental double-submit).
+            playerId: sessionStorage.getItem(`quiz_player_id_${cleanPin}`) || undefined,
+        });
     };
 
     return (

@@ -1,7 +1,18 @@
 import React, { useState } from 'react';
 
 const ScheduleModal = ({ isOpen, onClose, currentDate, onSchedule }) => {
-    const [date, setDate] = useState(currentDate ? new Date(currentDate).toISOString().slice(0, 16) : '');
+    // <input type="datetime-local"> expects local time, not UTC.
+    const toLocalInput = (value) => {
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) return '';
+        const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+        return local.toISOString().slice(0, 16);
+    };
+
+    const [date, setDate] = useState(() => (
+        currentDate ? toLocalInput(currentDate) : ''
+    ));
+    const [minDate] = useState(() => toLocalInput(Date.now() + 5 * 60000));
 
     if (!isOpen) return null;
 
@@ -14,8 +25,6 @@ const ScheduleModal = ({ isOpen, onClose, currentDate, onSchedule }) => {
         onSchedule(null);
         onClose();
     };
-
-    const minDate = new Date(Date.now() + 5 * 60000).toISOString().slice(0, 16); // 5 min from now
 
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-surfaceContainerLow backdrop-blur-sm animate-fade-in"

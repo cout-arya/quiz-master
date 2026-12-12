@@ -31,12 +31,13 @@ async function chunkPdf(buffer) {
         const chunkWords = words.slice(startIdx, endIdx);
         const text = chunkWords.join(' ');
 
-        // Approximate which page this chunk belongs to
-        const charPosition = fullText.indexOf(chunkWords[0]);
+        // Approximate the page from the chunk's position in the extracted text.
+        // Using indexOf(first word) is unreliable because common words appear on
+        // page 1, which made nearly every chunk report "Page ~1".
         const pageApprox = Math.min(
-            Math.ceil((charPosition / fullText.length) * totalPages),
+            Math.max(1, Math.ceil(((startIdx + 1) / words.length) * totalPages)),
             totalPages
-        ) || 1;
+        );
 
         chunks.push({
             text,
