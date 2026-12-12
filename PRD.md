@@ -5,7 +5,6 @@
 |-----------------|------------------------------------------|
 | **Product**     | QuizMaster.AI                            |
 | **Version**     | 2.0.0                                    |
-| **Author**      |                                |
 | **Date**        | May 15, 2026                             |
 | **Repository**  | `ai-quiz-builder` (monorepo)             |
 | **Status**      | Production Ready / v2.0 Shipped          |
